@@ -62,10 +62,6 @@ func HandleRequest(w http.ResponseWriter, r *http.Request) {
 		log.Println("[tc] ", dnsQueryString)
 		response, err = res.SendTcpQuery(dnsQuery)
 	}
-	if err == resolver.ErrRCode {
-		log.Println("[rc] ", dnsQueryString)
-		response, err = res.SendTcpQuery(dnsQuery)
-	}
 	if err != nil {
 		http.Error(w, "Failed to send DNS query", http.StatusInternalServerError)
 		log.Println("Failed to send DNS query:", dnsQueryString, err)

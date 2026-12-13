@@ -14,7 +14,6 @@ import (
 )
 
 var ErrTcFlag error = errors.New("TC")
-var ErrRCode error = errors.New("RC")
 
 var rs sync.Map
 
@@ -108,7 +107,15 @@ func (r *Resolver) SendUdpQuery(query []byte) ([]byte, error) {
 		return res, nil
 	}
 	conn := connPool.Get().(net.Conn)
-	defer connPool.Put(conn)
+	// ponytail: bound the upstream wait so a silent upstream can't hold
+	// the resolver lock and this goroutine forever (DoS).
+	timeout := time.Duration(*startup.Timeout) * time.Second
+	conn.SetDeadline(time.Now().Add(timeout))
+	defer func() {
+		// clear the deadline so a pooled reuse doesn't inherit a stale one
+		conn.SetDeadline(time.Time{})
+		connPool.Put(conn)
+	}()
 
 	_, err := conn.Write(query)
 	if err != nil {
@@ -131,11 +138,15 @@ func (r *Resolver) SendUdpQuery(query []byte) ([]byte, error) {
 	if isTruncated(resp) {
 		return nil, ErrTcFlag
 	}
-	if isDNSError(getRCode(resp)) {
-		return nil, ErrRCode
+	// RCODE != 0 (e.g. SERVFAIL, REFUSED) is a valid reply, not a transport
+	// error: forward it to the client instead of doubling the upstream cost
+	// with a TCP retry.
+	util.VLog("[reply] ", domain, "rcode=", getRCode(resp))
+	if util.ResponseMatchesQuery(query, resp) {
+		cache.Set(queryString, resp, time.Second*time.Duration(*startup.Ttl))
+	} else {
+		util.VLog("[mismatch] ", domain)
 	}
-	util.VLog("[reply] ", domain)
-	cache.Set(queryString, resp, time.Second*time.Duration(*startup.Ttl))
 	return resp, nil
 }
 
@@ -153,16 +164,19 @@ func (r *Resolver) SendTcpQuery(query []byte) ([]byte, error) {
 		return res, nil
 	}
 
-	conn, err := net.Dial("tcp", *startup.Upstream)
+	// ponytail: bound dial and I/O so a silent or unreachable upstream
+	// can't hold the resolver lock for the OS default (~2 min).
+	timeout := time.Duration(*startup.Timeout) * time.Second
+	conn, err := net.DialTimeout("tcp", *startup.Upstream, timeout)
+	if err != nil {
+		return nil, err
+	}
 	defer func() {
 		if err := conn.Close(); err != nil {
 			log.Printf("Error closing connection: %v", err)
 		}
 	}()
-
-	if err != nil {
-		return nil, err
-	}
+	conn.SetDeadline(time.Now().Add(timeout))
 
 	// Write the length of the query as a 2-byte big-endian integer
 	var length [2]byte
@@ -198,12 +212,12 @@ func (r *Resolver) SendTcpQuery(query []byte) ([]byte, error) {
 	resp := make([]byte, n)
 	copy(resp, buffer[:n])
 
-	if isDNSError(getRCode(resp)) {
-		return nil, ErrRCode
+	util.VLog("[reply] ", domain, "rcode=", getRCode(resp))
+	if util.ResponseMatchesQuery(query, resp) {
+		cache.Set(queryString, resp, time.Second*time.Duration(*startup.Ttl))
+	} else {
+		util.VLog("[mismatch] ", domain)
 	}
-
-	util.VLog("[reply] ", domain)
-	cache.Set(queryString, resp, time.Second*time.Duration(*startup.Ttl))
 	return resp, nil
 }
 
@@ -226,15 +240,4 @@ func getRCode(resp []byte) uint8 {
 	// which the old high-nibble read misread as RCODE=8 and rejected every
 	// successful query as "RC".
 	return resp[3] & 0x0F
-}
-
-func isDNSError(rcode uint8) bool {
-	switch rcode {
-	case 0:
-		return false
-	case 3:
-		return false
-	default:
-		return true
-	}
 }

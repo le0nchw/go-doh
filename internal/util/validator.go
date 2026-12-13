@@ -7,6 +7,40 @@ import (
 	"sync"
 )
 
+// ResponseMatchesQuery reports whether resp is a plausible reply to query:
+// the transaction ID must match and the question sections must be identical.
+// Used to decide whether an upstream response is safe to cache.
+func ResponseMatchesQuery(query, resp []byte) bool {
+	if len(query) < 12 || len(resp) < 12 {
+		return false
+	}
+	if !bytes.Equal(query[:2], resp[:2]) {
+		return false
+	}
+	qq, ok := questionBytes(query)
+	if !ok {
+		return false
+	}
+	rq, ok := questionBytes(resp)
+	return ok && bytes.Equal(qq, rq)
+}
+
+// questionBytes returns the raw bytes of the first question section
+// (name + type + class) of a DNS message.
+func questionBytes(data []byte) ([]byte, bool) {
+	if binary.BigEndian.Uint16(data[4:6]) == 0 {
+		return nil, false
+	}
+	offset := 12
+	if _, err := parseName(data, &offset); err != nil {
+		return nil, false
+	}
+	if offset+4 > len(data) {
+		return nil, false
+	}
+	return data[12 : offset+4], true
+}
+
 // DNSRequestValidator is a struct that represents a DNS request validator
 type DNSRequestValidator struct {
 	Data []byte

@@ -13,6 +13,10 @@ var Ttl = flag.Int("ttl", 0, "Time to cache in seconds")
 var Tcp = flag.Bool("tcp", false, "Use TCP to connect DNS upstream")
 var Verbose = flag.Bool("v", false, "Enable verbose logging")
 
+// Timeout bounds how long we wait for the upstream DNS server (dial + read),
+// so a silent/unreachable upstream can't hang a goroutine forever.
+var Timeout = flag.Int("timeout", 5, "Upstream DNS timeout in seconds")
+
 // ponytail: atomic int64 of unix seconds so CachedTime can be read from
 // handler/resolver/cache goroutines without a data race (F9). The ticker
 // updates once per second, so second precision is sufficient.
