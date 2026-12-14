@@ -24,7 +24,7 @@ func HandleRequest(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		dnsQuery = extractDNSQueryFromGET(r)
 	} else if r.Method == http.MethodPost {
-		dnsQuery = extractDNSQueryFromPOST(r)
+		dnsQuery = extractDNSQueryFromPOST(w, r)
 	} else {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -35,8 +35,17 @@ func HandleRequest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "No DNS query provided", http.StatusBadRequest)
 		return
 	}
+
+	validator := util.NewDNSRequestValidator(dnsQuery)
+	if err := validator.Validate(); err != nil {
+		http.Error(w, "DNS query malformed", http.StatusBadRequest)
+		log.Println("DNS query malformed:", err)
+		return
+	}
+
 	dnsQueryString, _ := util.EncodeBase64URL(dnsQuery)
 	if res, ok := cache.Get(dnsQueryString); ok {
+		util.VLog("[hit] ", dnsQueryString)
 		forwardDNSResponse(w, res)
 		return
 	}
@@ -50,12 +59,12 @@ func HandleRequest(w http.ResponseWriter, r *http.Request) {
 		response, err = res.SendUdpQuery(dnsQuery)
 	}
 	if err == resolver.ErrTcFlag {
-		log.Println("TC: ", dnsQueryString)
+		log.Println("[tc] ", dnsQueryString)
 		response, err = res.SendTcpQuery(dnsQuery)
 	}
 	if err != nil {
 		http.Error(w, "Failed to send DNS query", http.StatusInternalServerError)
-		log.Println("Failed to send DNS query:", err)
+		log.Println("Failed to send DNS query:", dnsQueryString, err)
 		return
 	}
 
@@ -76,17 +85,21 @@ func extractDNSQueryFromGET(r *http.Request) []byte {
 }
 
 // Extract the DNS query from the POST request
-func extractDNSQueryFromPOST(r *http.Request) []byte {
+func extractDNSQueryFromPOST(w http.ResponseWriter, r *http.Request) []byte {
+	// ponytail: DNS messages are <=65535 bytes over TCP; cap the body to
+	// prevent unbounded memory growth (memory-exhaustion DoS).
 	buffer := buffers.Get().(*bytes.Buffer)
 	defer func() {
 		buffer.Reset()
 		buffers.Put(buffer)
 	}()
-	_, err := io.Copy(buffer, r.Body)
+	_, err := io.Copy(buffer, http.MaxBytesReader(w, r.Body, 65535))
 	if err != nil {
 		return nil
 	}
-	return buffer.Bytes()
+	// ponytail: hand back a copy so the pooled buffer can be reset and reused
+	// without clobbering a concurrent request's query (pool-corruption fix).
+	return bytes.Clone(buffer.Bytes())
 }
 
 // Forward the DNS response to the client
