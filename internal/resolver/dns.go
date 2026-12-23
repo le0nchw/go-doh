@@ -32,13 +32,13 @@ var connPool = sync.Pool{
 // errConn is a placeholder net.Conn used when the upstream can't be dialed.
 type errConn struct{ err error }
 
-func (c *errConn) Read(_ []byte) (int, error)     { return 0, c.err }
-func (c *errConn) Write(_ []byte) (int, error)    { return 0, c.err }
-func (c *errConn) Close() error                   { return nil }
-func (c *errConn) LocalAddr() net.Addr            { return nil }
-func (c *errConn) RemoteAddr() net.Addr           { return nil }
-func (c *errConn) SetDeadline(_ time.Time) error  { return nil }
-func (c *errConn) SetReadDeadline(_ time.Time) error { return nil }
+func (c *errConn) Read(_ []byte) (int, error)         { return 0, c.err }
+func (c *errConn) Write(_ []byte) (int, error)        { return 0, c.err }
+func (c *errConn) Close() error                       { return nil }
+func (c *errConn) LocalAddr() net.Addr                { return nil }
+func (c *errConn) RemoteAddr() net.Addr               { return nil }
+func (c *errConn) SetDeadline(_ time.Time) error      { return nil }
+func (c *errConn) SetReadDeadline(_ time.Time) error  { return nil }
 func (c *errConn) SetWriteDeadline(_ time.Time) error { return nil }
 
 var bytes = sync.Pool{
@@ -100,10 +100,10 @@ func (r *Resolver) SendUdpQuery(query []byte) ([]byte, error) {
 	defer r.lock.Unlock()
 
 	domain := util.GetDomainName(query)
-	queryString, _ := util.EncodeBase64URL(query)
-	if res, ok := cache.Get(queryString); ok {
+	cacheKey := util.CacheKey(query)
+	if res, ok := cache.Get(cacheKey); ok {
 		debugStr, _ := util.EncodeBase64URL(res)
-		util.VLog("[hit] ", domain, queryString, debugStr)
+		util.VLog("[hit] ", domain, cacheKey, debugStr)
 		return res, nil
 	}
 	conn := connPool.Get().(net.Conn)
@@ -143,7 +143,7 @@ func (r *Resolver) SendUdpQuery(query []byte) ([]byte, error) {
 	// with a TCP retry.
 	util.VLog("[reply] ", domain, "rcode=", getRCode(resp))
 	if util.ResponseMatchesQuery(query, resp) {
-		cache.Set(queryString, resp, time.Second*time.Duration(*startup.Ttl))
+		cache.Set(cacheKey, resp, time.Second*time.Duration(*startup.Ttl))
 	} else {
 		util.VLog("[mismatch] ", domain)
 	}
@@ -156,11 +156,11 @@ func (r *Resolver) SendTcpQuery(query []byte) ([]byte, error) {
 	defer r.lock.Unlock()
 
 	domain := util.GetDomainName(query)
-	queryString, _ := util.EncodeBase64URL(query)
+	cacheKey := util.CacheKey(query)
 
-	if res, ok := cache.Get(queryString); ok {
+	if res, ok := cache.Get(cacheKey); ok {
 		debugStr, _ := util.EncodeBase64URL(res)
-		util.VLog("[hit] ", domain, queryString, debugStr)
+		util.VLog("[hit] ", domain, cacheKey, debugStr)
 		return res, nil
 	}
 
@@ -214,7 +214,7 @@ func (r *Resolver) SendTcpQuery(query []byte) ([]byte, error) {
 
 	util.VLog("[reply] ", domain, "rcode=", getRCode(resp))
 	if util.ResponseMatchesQuery(query, resp) {
-		cache.Set(queryString, resp, time.Second*time.Duration(*startup.Ttl))
+		cache.Set(cacheKey, resp, time.Second*time.Duration(*startup.Ttl))
 	} else {
 		util.VLog("[mismatch] ", domain)
 	}

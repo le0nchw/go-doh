@@ -43,14 +43,14 @@ func HandleRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	dnsQueryString, _ := util.EncodeBase64URL(dnsQuery)
-	if res, ok := cache.Get(dnsQueryString); ok {
-		util.VLog("[hit] ", dnsQueryString)
-		forwardDNSResponse(w, res)
+	cacheKey := util.CacheKey(dnsQuery)
+	if res, ok := cache.Get(cacheKey); ok {
+		util.VLog("[hit] ", cacheKey)
+		forwardDNSResponse(w, dnsQuery, res)
 		return
 	}
 
-	res := resolver.New(dnsQueryString)
+	res := resolver.New(cacheKey)
 	var response []byte
 	var err error
 	if *startup.Tcp {
@@ -59,17 +59,17 @@ func HandleRequest(w http.ResponseWriter, r *http.Request) {
 		response, err = res.SendUdpQuery(dnsQuery)
 	}
 	if err == resolver.ErrTcFlag {
-		log.Println("[tc] ", dnsQueryString)
+		log.Println("[tc] ", cacheKey)
 		response, err = res.SendTcpQuery(dnsQuery)
 	}
 	if err != nil {
 		http.Error(w, "Failed to send DNS query", http.StatusInternalServerError)
-		log.Println("Failed to send DNS query:", dnsQueryString, err)
+		log.Println("Failed to send DNS query:", cacheKey, err)
 		return
 	}
 
 	// Forward the DNS response to the client
-	forwardDNSResponse(w, response)
+	forwardDNSResponse(w, dnsQuery, response)
 }
 
 // Extract the DNS query from the GET request
@@ -103,8 +103,14 @@ func extractDNSQueryFromPOST(w http.ResponseWriter, r *http.Request) []byte {
 }
 
 // Forward the DNS response to the client
-func forwardDNSResponse(w http.ResponseWriter, response []byte) {
+func forwardDNSResponse(w http.ResponseWriter, dnsQuery, response []byte) {
 	w.Header().Set("Content-Type", "application/dns-message")
+	// Cache entries are keyed by the question, so a hit can carry another
+	// client's transaction ID; rewriting keeps the answer matched to this
+	// request. Fresh responses are rewritten into an identical copy.
+	if out := util.RewriteCachedResponse(response, dnsQuery); len(out) > 0 {
+		response = out
+	}
 	_, err := w.Write(response)
 	if err != nil {
 		log.Println("Failed to forward DNS response:", err)
