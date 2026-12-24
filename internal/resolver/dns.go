@@ -7,7 +7,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
-	"log"
 	"net"
 	"sync"
 	"time"
@@ -32,13 +31,13 @@ var connPool = sync.Pool{
 // errConn is a placeholder net.Conn used when the upstream can't be dialed.
 type errConn struct{ err error }
 
-func (c *errConn) Read(_ []byte) (int, error)     { return 0, c.err }
-func (c *errConn) Write(_ []byte) (int, error)    { return 0, c.err }
-func (c *errConn) Close() error                   { return nil }
-func (c *errConn) LocalAddr() net.Addr            { return nil }
-func (c *errConn) RemoteAddr() net.Addr           { return nil }
-func (c *errConn) SetDeadline(_ time.Time) error  { return nil }
-func (c *errConn) SetReadDeadline(_ time.Time) error { return nil }
+func (c *errConn) Read(_ []byte) (int, error)         { return 0, c.err }
+func (c *errConn) Write(_ []byte) (int, error)        { return 0, c.err }
+func (c *errConn) Close() error                       { return nil }
+func (c *errConn) LocalAddr() net.Addr                { return nil }
+func (c *errConn) RemoteAddr() net.Addr               { return nil }
+func (c *errConn) SetDeadline(_ time.Time) error      { return nil }
+func (c *errConn) SetReadDeadline(_ time.Time) error  { return nil }
 func (c *errConn) SetWriteDeadline(_ time.Time) error { return nil }
 
 var bytes = sync.Pool{
@@ -60,6 +59,20 @@ var tcpBytes = sync.Pool{
 	},
 }
 
+// tcpConns pools established TCP connections so -tcp mode can reuse one
+// upstream connection instead of dialing per query. Idle conns may be closed
+// by the upstream; SendTcpQuery retries once with a fresh dial on I/O error.
+var tcpConns = sync.Pool{
+	New: func() interface{} {
+		timeout := time.Duration(*startup.Timeout) * time.Second
+		conn, err := net.DialTimeout("tcp", *startup.Upstream, timeout)
+		if err != nil {
+			return &errConn{err: err}
+		}
+		return conn
+	},
+}
+
 func init() {
 	go func() {
 		for range time.Tick(time.Minute) {
@@ -78,6 +91,7 @@ func init() {
 }
 
 type Resolver struct {
+	key    string
 	lock   sync.Mutex
 	Expiry time.Time
 }
@@ -86,7 +100,7 @@ func New(key string) *Resolver {
 	if val, ok := rs.Load(key); ok {
 		return val.(*Resolver)
 	}
-	r := &Resolver{}
+	r := &Resolver{key: key}
 	r.lock.Lock()
 	r.Expiry = startup.Now().Add(time.Second * 10)
 	r.lock.Unlock()
@@ -94,18 +108,13 @@ func New(key string) *Resolver {
 	return r
 }
 
-// Send the UDP DNS query to upstream DNS resolver
+// Send the UDP DNS query to upstream DNS resolver.
+// The caller has already checked the cache and singleflight dedupes
+// concurrent misses, so there is no cache lookup here.
 func (r *Resolver) SendUdpQuery(query []byte) ([]byte, error) {
 	r.lock.Lock()
 	defer r.lock.Unlock()
 
-	domain := util.GetDomainName(query)
-	queryString, _ := util.EncodeBase64URL(query)
-	if res, ok := cache.Get(queryString); ok {
-		debugStr, _ := util.EncodeBase64URL(res)
-		util.VLog("[hit] ", domain, queryString, debugStr)
-		return res, nil
-	}
 	conn := connPool.Get().(net.Conn)
 	// ponytail: bound the upstream wait so a silent upstream can't hold
 	// the resolver lock and this goroutine forever (DoS).
@@ -141,11 +150,11 @@ func (r *Resolver) SendUdpQuery(query []byte) ([]byte, error) {
 	// RCODE != 0 (e.g. SERVFAIL, REFUSED) is a valid reply, not a transport
 	// error: forward it to the client instead of doubling the upstream cost
 	// with a TCP retry.
-	util.VLog("[reply] ", domain, "rcode=", getRCode(resp))
+	util.VLog("[reply] ", r.key, "rcode=", getRCode(resp))
 	if util.ResponseMatchesQuery(query, resp) {
-		cache.Set(queryString, resp, time.Second*time.Duration(*startup.Ttl))
+		cache.Set(r.key, resp, time.Second*time.Duration(*startup.Ttl))
 	} else {
-		util.VLog("[mismatch] ", domain)
+		util.VLog("[mismatch] ", r.key)
 	}
 	return resp, nil
 }
@@ -155,44 +164,60 @@ func (r *Resolver) SendTcpQuery(query []byte) ([]byte, error) {
 	r.lock.Lock()
 	defer r.lock.Unlock()
 
-	domain := util.GetDomainName(query)
-	queryString, _ := util.EncodeBase64URL(query)
-
-	if res, ok := cache.Get(queryString); ok {
-		debugStr, _ := util.EncodeBase64URL(res)
-		util.VLog("[hit] ", domain, queryString, debugStr)
-		return res, nil
-	}
-
-	// ponytail: bound dial and I/O so a silent or unreachable upstream
-	// can't hold the resolver lock for the OS default (~2 min).
-	timeout := time.Duration(*startup.Timeout) * time.Second
-	conn, err := net.DialTimeout("tcp", *startup.Upstream, timeout)
+	resp, err := r.tcpExchange(query, true)
 	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		if err := conn.Close(); err != nil {
-			log.Printf("Error closing connection: %v", err)
+		// The pooled conn may have been closed by the upstream while idle;
+		// retry once with a fresh dial before failing the request.
+		timeout := time.Duration(*startup.Timeout) * time.Second
+		conn, derr := net.DialTimeout("tcp", *startup.Upstream, timeout)
+		if derr != nil {
+			return nil, err
 		}
-	}()
-	conn.SetDeadline(time.Now().Add(timeout))
-
-	// Write the length of the query as a 2-byte big-endian integer
-	var length [2]byte
-	binary.BigEndian.PutUint16(length[:], uint16(len(query)))
-	_, err = conn.Write(length[:])
-	if err != nil {
-		return nil, err
+		return r.tcpExchangeConn(query, conn, false)
 	}
 
-	// Write the query
-	_, err = conn.Write(query)
+	util.VLog("[tcp] ", r.key, "rcode=", getRCode(resp))
+	if util.ResponseMatchesQuery(query, resp) {
+		cache.Set(r.key, resp, time.Second*time.Duration(*startup.Ttl))
+	} else {
+		util.VLog("[mismatch] ", r.key)
+	}
+	return resp, nil
+}
+
+// tcpExchange runs one DNS query over a conn taken from the pool.
+func (r *Resolver) tcpExchange(query []byte, pooled bool) ([]byte, error) {
+	conn := tcpConns.Get().(net.Conn)
+	return r.tcpExchangeConn(query, conn, pooled)
+}
+
+// tcpExchangeConn writes a length-prefixed query and reads the response.
+// On success the conn is returned to the pool (or closed when not pooled);
+// on error it is always closed.
+func (r *Resolver) tcpExchangeConn(query []byte, conn net.Conn, pooled bool) (resp []byte, err error) {
+	timeout := time.Duration(*startup.Timeout) * time.Second
+	conn.SetDeadline(time.Now().Add(timeout))
+	defer func() {
+		if err != nil || !pooled {
+			conn.Close()
+			return
+		}
+		conn.SetDeadline(time.Time{})
+		tcpConns.Put(conn)
+	}()
+
+	// length prefix + query in a single write
+	buffer := tcpBytes.Get().([]byte)
+	defer tcpBytes.Put(buffer)
+	binary.BigEndian.PutUint16(buffer[:2], uint16(len(query)))
+	copy(buffer[2:], query)
+	_, err = conn.Write(buffer[:2+len(query)])
 	if err != nil {
 		return nil, err
 	}
 
 	// Read the length of the response
+	var length [2]byte
 	_, err = io.ReadFull(conn, length[:])
 	if err != nil {
 		return nil, err
@@ -200,8 +225,6 @@ func (r *Resolver) SendTcpQuery(query []byte) ([]byte, error) {
 	responseLength := binary.BigEndian.Uint16(length[:])
 
 	// Read the response
-	buffer := tcpBytes.Get().([]byte)
-	defer tcpBytes.Put(buffer)
 	n, err := io.ReadFull(conn, buffer[:responseLength])
 	if err != nil {
 		return nil, err
@@ -209,15 +232,8 @@ func (r *Resolver) SendTcpQuery(query []byte) ([]byte, error) {
 
 	// ponytail: copy out of the pooled buffer before returning/caching so the
 	// backing array can be safely handed back to the pool (data-integrity fix).
-	resp := make([]byte, n)
+	resp = make([]byte, n)
 	copy(resp, buffer[:n])
-
-	util.VLog("[reply] ", domain, "rcode=", getRCode(resp))
-	if util.ResponseMatchesQuery(query, resp) {
-		cache.Set(queryString, resp, time.Second*time.Duration(*startup.Ttl))
-	} else {
-		util.VLog("[mismatch] ", domain)
-	}
 	return resp, nil
 }
 

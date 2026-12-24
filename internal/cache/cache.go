@@ -19,9 +19,10 @@ type dnsCache struct {
 }
 
 var (
-	mu    sync.Mutex
-	data  = make(map[string]dnsCache, maxEntries)
-	order []string // insertion order, used to evict the oldest entry
+	mu        sync.Mutex
+	data      = make(map[string]dnsCache, maxEntries)
+	order     []string // insertion order, used to evict the oldest entry
+	lastPrune time.Time
 )
 
 // prune removes expired entries. Caller must hold mu.
@@ -66,25 +67,31 @@ func Set(key string, response []byte, ttl time.Duration) {
 	mu.Lock()
 	defer mu.Unlock()
 
-	// Reclaim expired entries so the map does not grow past maxEntries even if
-	// some keys are never re-accessed, then evict the oldest entry if still at
-	// capacity.
-	prune()
+	// Reclaim expired entries at most once per second so Set stays cheap on
+	// the hot path, then evict the oldest entry if still at capacity.
+	now := startup.Now()
+	if now.After(lastPrune) {
+		lastPrune = now
+		prune()
+	}
 	if len(data) >= maxEntries && len(order) > 0 {
 		oldest := order[0]
 		delete(data, oldest)
 		order = order[1:]
 	}
-	// Mark this key as the most-recently-inserted.
-	for i := range order {
-		if order[i] == key {
-			order = append(order[:i], order[i+1:]...)
-			break
+	// Mark this key as the most-recently-inserted; only a key that is already
+	// present needs the order scan.
+	if _, exists := data[key]; exists {
+		for i := range order {
+			if order[i] == key {
+				order = append(order[:i], order[i+1:]...)
+				break
+			}
 		}
 	}
 	data[key] = dnsCache{
 		Response: response,
-		Expiry:   startup.Now().Add(ttl),
+		Expiry:   now.Add(ttl),
 	}
 	order = append(order, key)
 }
