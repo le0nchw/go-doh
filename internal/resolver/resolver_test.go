@@ -92,7 +92,7 @@ func makeDNSQuery(id uint16, domain string) []byte {
 		q = append(q, byte(len(label)))
 		q = append(q, []byte(label)...)
 	}
-	q = append(q, 0)         // root label
+	q = append(q, 0)          // root label
 	q = append(q, 0x00, 0x01) // TYPE A
 	q = append(q, 0x00, 0x01) // CLASS IN
 	return q
@@ -106,7 +106,7 @@ func buildResponse(query []byte) []byte {
 	copy(resp, query)
 	resp[2] = 0x81 // QR=1, RD echoed
 	resp[3] = 0x80 // RA=1, RCODE 0  (ponytail: realistic reply; RA set is what
-	               // tripped the old high-nibble RCODE read into "RC" failures
+	// tripped the old high-nibble RCODE read into "RC" failures
 	resp[11] = query[1]
 	return resp
 }
