@@ -1,8 +1,8 @@
 package main
 
 import (
-	"flag"
 	doh "doh/internal"
+	"flag"
 )
 
 func main() {

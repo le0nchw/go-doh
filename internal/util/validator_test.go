@@ -20,7 +20,7 @@ func buildQuery(flags uint16, name string, qd, an, ns, ar uint16) []byte {
 		q = append(q, byte(len(label)))
 		q = append(q, []byte(label)...)
 	}
-	q = append(q, 0)        // root label
+	q = append(q, 0)          // root label
 	q = append(q, 0x00, 0x01) // TYPE A
 	q = append(q, 0x00, 0x01) // CLASS IN
 	return q
@@ -138,11 +138,11 @@ func TestValidateAcceptsEDNSOPT_F5(t *testing.T) {
 	q := buildQuery(0x0100, "example.com", 1, 0, 0, 1)
 	// OPT record: NAME=root(0x00), TYPE=41(0x0029), CLASS=udp size, TTL=0,
 	// RDLENGTH=0, no RDATA.
-	q = append(q, 0x00)                       // root name
-	q = append(q, 0x00, 0x29)                 // TYPE OPT
-	q = append(q, 0x10, 0x00)                 // CLASS = 4096 (UDP payload size)
-	q = append(q, 0x00, 0x00, 0x00, 0x00)     // TTL (ext RCODE / ver / TTL)
-	q = append(q, 0x00, 0x00)                 // RDLENGTH = 0
+	q = append(q, 0x00)                   // root name
+	q = append(q, 0x00, 0x29)             // TYPE OPT
+	q = append(q, 0x10, 0x00)             // CLASS = 4096 (UDP payload size)
+	q = append(q, 0x00, 0x00, 0x00, 0x00) // TTL (ext RCODE / ver / TTL)
+	q = append(q, 0x00, 0x00)             // RDLENGTH = 0
 	if err := NewDNSRequestValidator(q).Validate(); err != nil {
 		t.Fatalf("EDNS OPT query should pass: %v", err)
 	}
