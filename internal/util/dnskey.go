@@ -1,6 +1,7 @@
 package util
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"strings"
@@ -60,9 +61,20 @@ func questionKey(query []byte) (string, bool) {
 // RewriteCachedResponse adapts a cached DNS response for a new query: the
 // transaction ID and question section are taken from query so a cached answer
 // can be served to a different client transaction. The cached response is not
-// modified; a copy is returned. When the question sections cannot be located
-// or differ in length, only the ID is rewritten.
+// modified; when it already matches the query (the common fresh-response case)
+// it is returned as-is, otherwise a rewritten copy is returned. When the
+// question sections cannot be located or differ in length, only the ID is
+// rewritten.
 func RewriteCachedResponse(cached, query []byte) []byte {
+	if len(cached) >= 2 && len(query) >= 2 &&
+		cached[0] == query[0] && cached[1] == query[1] {
+		qEnd, ok1 := questionEnd(query)
+		rEnd, ok2 := questionEnd(cached)
+		if ok1 && ok2 && qEnd == rEnd &&
+			qEnd > 12 && bytes.Equal(cached[12:qEnd], query[12:qEnd]) {
+			return cached
+		}
+	}
 	out := make([]byte, len(cached))
 	copy(out, cached)
 	if len(out) >= 2 && len(query) >= 2 {

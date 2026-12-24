@@ -10,6 +10,8 @@ import (
 	"log"
 	"net/http"
 	"sync"
+
+	"golang.org/x/sync/singleflight"
 )
 
 var buffers = sync.Pool{
@@ -17,6 +19,10 @@ var buffers = sync.Pool{
 		return &bytes.Buffer{}
 	},
 }
+
+// flight dedupes concurrent upstream queries for the same DNS name, so a
+// burst of cache misses doesn't stampede the upstream server.
+var flight singleflight.Group
 
 func HandleRequest(w http.ResponseWriter, r *http.Request) {
 	// Extract the DNS query from the request
@@ -50,18 +56,10 @@ func HandleRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res := resolver.New(cacheKey)
-	var response []byte
-	var err error
-	if *startup.Tcp {
-		response, err = res.SendTcpQuery(dnsQuery)
-	} else {
-		response, err = res.SendUdpQuery(dnsQuery)
-	}
-	if err == resolver.ErrTcFlag {
-		log.Println("[tc] ", cacheKey)
-		response, err = res.SendTcpQuery(dnsQuery)
-	}
+	// singleflight: concurrent misses for the same name share one upstream query
+	v, err, _ := flight.Do(cacheKey, func() (any, error) {
+		return queryUpstream(dnsQuery, cacheKey)
+	})
 	if err != nil {
 		http.Error(w, "Failed to send DNS query", http.StatusInternalServerError)
 		log.Println("Failed to send DNS query:", cacheKey, err)
@@ -69,7 +67,22 @@ func HandleRequest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Forward the DNS response to the client
-	forwardDNSResponse(w, dnsQuery, response)
+	forwardDNSResponse(w, dnsQuery, v.([]byte))
+}
+
+// queryUpstream performs the upstream DNS query, falling back to TCP when the
+// UDP reply has the TC flag set.
+func queryUpstream(dnsQuery []byte, cacheKey string) ([]byte, error) {
+	res := resolver.New(cacheKey)
+	if *startup.Tcp {
+		return res.SendTcpQuery(dnsQuery)
+	}
+	response, err := res.SendUdpQuery(dnsQuery)
+	if err == resolver.ErrTcFlag {
+		log.Println("[tc] ", cacheKey)
+		return res.SendTcpQuery(dnsQuery)
+	}
+	return response, err
 }
 
 // Extract the DNS query from the GET request
